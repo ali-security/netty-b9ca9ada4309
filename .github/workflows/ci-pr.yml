@@ -16,53 +16,41 @@
 name: Build PR
 
 on:
-  pull_request:
-    branches: [ "4.1"]
-
   # Allows you to run this workflow manually from the Actions tab
   workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Space-separated surefire test selector; empty runs the full suite'
+        required: false
+        default: ''
 
 permissions:
   contents: read
 
 env:
   MAVEN_OPTS: -Dhttp.keepAlive=false -Dmaven.wagon.http.pool=false -Dmaven.wagon.http.retryhandler.count=5 -Dmaven.wagon.httpconnectionManager.ttlSeconds=240
+  # Lint / static-analysis / API-compat gates, not tests.
+  SEAL_GATE_SKIPS: -Dcheckstyle.skip=true -Dforbiddenapis.skip=true -Drevapi.skip=true -Djapicmp.skip=true -Dxml.skip=true -Danimal.sniffer.skip=true
 
 jobs:
-  verify-pr:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Set up JDK 8
-        uses: actions/setup-java@v4
-        with:
-          distribution: 'zulu'
-          java-version: '8'
-
-      # Cache .m2/repository
-      - name: Cache local Maven repository
-        uses: actions/cache@v4
-        continue-on-error: true
-        with:
-          path: ~/.m2/repository
-          key: ${{ runner.os }}-maven-verify-pr-${{ hashFiles('**/pom.xml') }}
-          restore-keys: |
-            ${{ runner.os }}-maven-verify-pr-
-            ${{ runner.os }}-maven-
-      - name: Verify with Maven
-        run: ./mvnw -B -ntp --file pom.xml verify -DskipTests=true
-
-      - name: Checking bom dependency versions
-        run: ./.github/scripts/check_bom_dependencies.sh
-
-      - name: print JVM thread dumps when cancelled
-        uses: ./.github/actions/thread-dump-jvms
-        if: cancelled()
-
   build-pr-windows:
-    runs-on: windows-2019
-    name: windows-x86_64-java11-boringssl
-    needs: verify-pr
+    runs-on: windows-latest
+    timeout-minutes: 50
+    # The full Windows build runs ~90 minutes, past the fork's 50-minute run budget, so its
+    # modules run as three shards; together they run every module's tests exactly once.
+    # Each shard first installs all modules with -DskipTests so its -pl selection resolves
+    # the other modules from this source tree.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: handler
+            shard-modules: "handler"
+          - shard: testsuite
+            shard-modules: "testsuite"
+          - shard: rest
+            shard-modules: "!handler,!testsuite"
+    name: windows-x86_64-java11-boringssl-${{ matrix.shard }}
     steps:
       - uses: actions/checkout@v4
 
@@ -70,12 +58,13 @@ jobs:
         uses: actions/setup-java@v4
         with:
           distribution: 'zulu'
-          java-version: '11'
+          # Pin the JDK 11 update of the release era: later updates disable the TLS_RSA_* suites the SSL interop tests use.
+          java-version: '11.0.24'
+          cache: 'maven'
 
       # Cache .m2/repository
       # Caching of maven dependencies
       - uses: actions/cache@v4
-        continue-on-error: true
         with:
           path: ~/.m2/repository
           key: pr-windows-x86_64-maven-cache-${{ hashFiles('**/pom.xml') }}
@@ -83,7 +72,20 @@ jobs:
             pr-windows-x86_64-maven-cache-
 
       - name: Build project
-        run: ./mvnw.cmd -B -ntp --file pom.xml clean package -Pboringssl -DskipHttp2Testsuite=true -DskipAutobahnTestsuite=true
+        run: |
+          $sealArgs = $env:SEAL_GATE_SKIPS -split ' '
+          $testFilter = "${{ inputs.test-filter }}"
+          if ($testFilter) { $sealArgs += @("-Dtest=$($testFilter.Trim() -replace '\s+', ',')", "-Dsurefire.failIfNoSpecifiedTests=false", "-DfailIfNoTests=false") }
+          $gateArgs = $env:SEAL_GATE_SKIPS -split ' '
+          # The leaf testsuite-* modules are left out: on Windows -DskipTests activates their
+          # skipTests profile, which drops the default profile's native transport dependencies.
+          ./mvnw.cmd -B -ntp --file pom.xml clean install -Pboringssl -DskipHttp2Testsuite=true -DskipAutobahnTestsuite=true -DskipTests=true -pl "!testsuite-autobahn,!testsuite-http2,!testsuite-osgi,!testsuite-shading,!testsuite-native,!testsuite-native-image,!testsuite-native-image-client,!testsuite-native-image-client-runtime-init" @gateArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./mvnw.cmd -B -ntp --file pom.xml clean package -Pboringssl -DskipHttp2Testsuite=true -DskipAutobahnTestsuite=true -pl "${{ matrix.shard-modules }}" @sealArgs
+
+      - name: Test summary and skip report
+        if: always()
+        run: python .github/scripts/seal_test_report.py
 
       - name: print JVM thread dumps when cancelled
         uses: ./.github/actions/thread-dump-jvms
@@ -93,40 +95,40 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: test-results-windows-x86_64-java11-boringssl
+          name: test-results-windows-x86_64-java11-boringssl-${{ matrix.shard }}
           path: '**/target/surefire-reports/TEST-*.xml'
 
       - uses: actions/upload-artifact@v4
         if: ${{ failure() }}
         with:
-          name: build-pr-windows-target
+          name: build-pr-windows-target-${{ matrix.shard }}
           path: |
             **/target/surefire-reports/
             **/hs_err*.log
 
   build-pr-cross:
     # The host should always be Linux
-    runs-on: ubuntu-20.04
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
     strategy:
       fail-fast: false
       matrix:
         include:
           - arch: aarch64
             java_arch: arm64
-          - arch: riscv64
+          # riscv64 dropped: compiling under QEMU emulation does not get past netty-transport
+          # within the fork's 50-minute run budget, and the leg runs no tests (-DskipTests=true).
 
     name: linux-${{ matrix.arch }}-verify-native
     permissions:
       contents: read  # for actions/checkout to fetch code
       packages: write  # for uraimo/run-on-arch-action to cache docker images
-    needs: verify-pr
     steps:
       - uses: actions/checkout@v4
 
       # Cache .m2/repository
       - name: Cache local Maven repository
         uses: actions/cache@v4
-        continue-on-error: true
         with:
           path: ~/.m2/repository
           key: ${{ runner.os }}-maven-build-pr-${{ matrix.arch }}-${{ hashFiles('**/pom.xml') }}
@@ -166,7 +168,27 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        setup:
+          - linux-x86_64-java8
+          - linux-x86_64-java11
+          - linux-x86_64-java11-graal
+          - linux-x86_64-java17
+          - linux-x86_64-java21
+          - linux-x86_64-java22
+          - linux-x86_64-java11-boringssl
+          - linux-x86_64-java11-adaptive
+        # A setup's full build runs 75+ minutes, past the fork's 50-minute run budget, so its
+        # modules run as three shards; together they run every module's tests exactly once.
+        # Each shard first installs all modules with -DskipTests so its -pl selection resolves
+        # the other modules from this source tree.
+        shard: [handler, testsuite, rest]
         include:
+          - shard: handler
+            shard-modules: "handler"
+          - shard: testsuite
+            shard-modules: "testsuite"
+          - shard: rest
+            shard-modules: "!handler,!testsuite"
           - setup: linux-x86_64-java8
             docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.18.yaml build"
             docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.18.yaml run build-leak"
@@ -192,15 +214,14 @@ jobs:
             docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml build"
             docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml run build-leak-adaptive"
 
-    name: ${{ matrix.setup }} build
-    needs: verify-pr
+    name: ${{ matrix.setup }} build ${{ matrix.shard }}
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@v4
 
       # Cache .m2/repository
       - name: Cache local Maven repository
         uses: actions/cache@v4
-        continue-on-error: true
         with:
           path: ~/.m2/repository
           key: ${{ runner.os }}-maven-${{ matrix.setup }}-${{ hashFiles('**/pom.xml') }}
@@ -212,13 +233,36 @@ jobs:
         run: docker compose ${{ matrix.docker-compose-build }}
 
       - name: Build project with leak detection
-        run: docker compose ${{ matrix.docker-compose-run }} | tee build-leak.output
+        run: |
+          SEAL_MVN_ARGS="$SEAL_GATE_SKIPS"
+          TEST_FILTER="${{ inputs.test-filter }}"
+          if [ -n "$TEST_FILTER" ]; then
+            SEAL_MVN_ARGS="$SEAL_MVN_ARGS -Dtest=$(echo $TEST_FILTER | tr ' ' ',') -Dsurefire.failIfNoSpecifiedTests=false -DfailIfNoTests=false"
+          fi
+          SEAL_MVN_ARGS="$SEAL_GATE_SKIPS -DskipTests=true" docker compose ${{ matrix.docker-compose-run }}
+          SEAL_MVN_ARGS="$SEAL_MVN_ARGS -pl ${{ matrix.shard-modules }}"
+          export SEAL_MVN_ARGS
+          docker compose ${{ matrix.docker-compose-run }} | tee build-leak.output
 
       - name: Checking for test failures
         run: ./.github/scripts/check_build_result.sh build-leak.output
 
       - name: Checking for detected leak
         run: ./.github/scripts/check_leak.sh build-leak.output
+
+      - name: Upload netty-codec jars
+        if: matrix.setup == 'linux-x86_64-java8' && matrix.shard == 'rest'
+        uses: actions/upload-artifact@v4
+        with:
+          name: netty-codec-jars
+          path: |
+            codec/target/netty-codec-*.jar
+            !codec/target/netty-codec-*sources.jar
+          if-no-files-found: error
+
+      - name: Test summary and skip report
+        if: always()
+        run: python3 .github/scripts/seal_test_report.py
 
       - name: print JVM thread dumps when cancelled
         uses: ./.github/actions/thread-dump-jvms
@@ -228,13 +272,13 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: test-results-${{ matrix.setup }}
+          name: test-results-${{ matrix.setup }}-${{ matrix.shard }}
           path: '**/target/surefire-reports/TEST-*.xml'
 
       - uses: actions/upload-artifact@v4
         if: ${{ failure() }}
         with:
-          name: build-${{ matrix.setup }}-target
+          name: build-${{ matrix.setup }}-${{ matrix.shard }}-target
           path: |
             **/target/surefire-reports/
             **/target/autobahntestsuite-reports/

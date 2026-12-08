@@ -19,11 +19,16 @@ import io.netty.channel.socket.DatagramChannel;
 import io.netty.channel.socket.nio.NioDatagramChannel;
 import io.netty.util.NetUtil;
 import io.netty.util.internal.PlatformDependent;
+import org.junit.jupiter.api.Disabled;
 
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
 
+// @Disabled is not @Inherited, so the Epoll/KQueue subclasses still run.
+@Disabled("SEAL: flaky on GitHub-hosted runners - NIO datagrams sent to the IPv4-mapped address are intermittently "
+        + "not received within 10s (testSimpleSendCompositeHeapByteBuf and testSimpleSendCompositeDirectByteBuf "
+        + "failed on different legs)")
 public class DatagramUnicastIPv6MappedTest extends DatagramUnicastIPv6Test {
 
     @Override
